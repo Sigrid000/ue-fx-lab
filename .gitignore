@@ -1,0 +1,25 @@
+# Unreal
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+*.VC.db
+*.opensdf
+*.sdf
+*.sln.docstates
+*.suo
+*.xcodeproj
+*.xcworkspace
+.idea/
+.vs/
+*.user
+*.userprefs
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local large caches
+*.pdb
+*.exe
+*.dll
