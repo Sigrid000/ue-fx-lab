@@ -1,41 +1,23 @@
-# 01 · Chromatic Aberration（色差）
+# 01 · 色差（Chromatic Aberration）
 
-全屏后处理：红/蓝通道水平错位采样，绿色保持原位。
+全屏后处理：红/蓝通道左右错位，绿色保持原位。
 
 ## 预览
 
 ![after](preview-after.png)
 
-## 挂点
+## 怎么做
 
-- **Post Process Material**
-- 应用到场景：**Post Process Volume**（勾选 Infinite Extent / Unbound）
-- **不要**把该材质拖到 Cube 的材质槽
+1. 新建材质，`Material Domain = Post Process`
+2. `SceneTexture` 选 **PostProcessInput0**（不要选 SceneColor）
+3. 用 Custom 节点，代码见 [`ChromaticAberration_Custom.hlsl`](ChromaticAberration_Custom.hlsl)
+4. Custom 输出接到 **Emissive Color**
+5. 关卡里放 **Post Process Volume**，勾选 Unbound，把材质挂进 Post Process Materials
 
-## 关键注意
+`Intensity`：当前 Fetch 版单位是**像素**，大约 `3`～`10`。
 
-| 正确 | 错误 |
-|------|------|
-| SceneTexture Id = `PostProcessInput0` | `SceneColor`（PP Domain 会编译失败） |
-| 挂 Volume | 挂到单个 Mesh |
+## 关于关卡文件
 
-## Custom HLSL
-
-见 [`ChromaticAberration_Custom.hlsl`](ChromaticAberration_Custom.hlsl)。
-
-材质图最少节点：
-
-1. `ScalarParameter` → `Intensity`
-2. `SceneTexture`（PostProcessInput0）→ Color → Custom.`SceneColor`
-3. Custom（Output **Float3**）→ **Emissive Color**
-
-强度单位：
-
-- **Fetch 版**（当前默认）：像素，常用 `3`～`10`
-- **UV Lookup 版**（文件内注释）：UV，常用 `0.005`～`0.05`
-
-## 本地工程
-
-练习可用 `TP_BlankBP` 关卡 `ChromaticAberration`。  
-材质请 Save 到 `/Game/`，不要只留 Autosave。  
-后续若上传演示关卡，请用 **Empty Level** 小展台，不要整份 OpenWorld。
+本目录**暂不上传** `.umap`。  
+本地练习关卡在工程 `TP_BlankBP/Content/ChromaticAberration`，由 Open World 模板另存，会带大量 `__ExternalActors__`，不适合直接放进作品集。  
+以后若补关卡，会改用 **Empty 小演示关卡** 再上传。

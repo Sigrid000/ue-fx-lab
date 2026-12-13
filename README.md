@@ -1,43 +1,27 @@
-# UE Fx Lab
+# UE Fx Lab · 作品集
 
-Unreal Engine **post-process / tools** mini-lab（作品集用）。
+这是我的 **Unreal Engine 效果 / 工具作品集**（自学与面试展示用）。
 
-每个效果一个编号文件夹；先做文档 + HLSL + 预览图，关卡二进制按需再补。
+按效果分文件夹，每个效果包含：说明、可复现代码、预览图。  
+**不包含** Unreal Engine 引擎源码。
 
-## 效果目录
+## 目录
 
-| # | 效果 | 路径 | 状态 |
-|---|------|------|------|
-| 01 | Chromatic Aberration（色差） | [`effects/01-chromatic-aberration`](effects/01-chromatic-aberration) | ✅ |
-| 02 | Outline（描边） | `effects/02-outline` | ⏳ 下次 |
-| 03 | … | | |
+| # | 效果 | 路径 |
+|---|------|------|
+| 01 | 色差 Chromatic Aberration | [effects/01-chromatic-aberration](effects/01-chromatic-aberration) |
+| 02 | 描边 Outline | 待做 |
 
-### 01 预览
+### 01 色差预览
 
-![Chromatic aberration on a cube](effects/01-chromatic-aberration/preview-after.png)
+![色差效果](effects/01-chromatic-aberration/preview-after.png)
 
-## 约定（后面加效果照这个来）
+## 仓库里有什么 / 没有什么
 
-每个 `effects/NN-name/` 建议包含：
-
-1. `README.md` — 原理、挂点、步骤  
-2. 可复现代码（`.hlsl` / 说明）  
-3. `preview-after.png`（最好再有 before）  
-4. **不**默认上传 OpenWorld 整张大关卡  
-
-工具类放 `tools/`，插件骨架放 `plugins/`。
-
-## 为什么不推引擎源码
-
-本仓库只放自己的效果与说明。Unreal Engine 源码有许可与体积问题，不适合当作品集仓库。
-
-## 简历可写要点（色差）
-
-- Post Process Material + Volume（Unbound）整屏生效  
-- 采样用 `PostProcessInput0`，不是 Surface 的 `SceneColor`  
-- Custom HLSL：`Fetch` 像素偏移 vs UV `SceneTextureLookup`  
-- 效果挂 Volume，不挂 Mesh 材质槽  
+- **有：** 效果说明、Custom HLSL、预览截图  
+- **暂无：** `.umap` 关卡文件（见各效果 README；本地可用练习工程打开）  
+- **不会上传：** 完整 UE 引擎源码  
 
 ## License
 
-学习 / 作品集用途；使用 UE 需遵守 Epic EULA。
+作品集 / 学习用途。使用 Unreal Engine 需遵守 Epic EULA。
