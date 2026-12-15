@@ -27,7 +27,7 @@
 | 4a | Integrate：近→远累加雾色与 `T` | FogTexture |
 | 4b | Compose：`Fog + Scene * T`，再 Copy 回 SceneColor | 最终画面 |
 
-默认网格约 `160×90×32`（教学用写死；UE 本体按分辨率 / `GridPixelSize` 自适应，Z 常到 128）。
+默认网格约 `160×90×32`（UE 本体按分辨率 / `GridPixelSize` 自适应，Z 常到 128）。
 
 ## 和 UE 体积雾的主要差别
 
