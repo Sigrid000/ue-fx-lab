@@ -93,7 +93,7 @@ bool Analyzer::contains_ci(const std::string_view haystack, const std::string_vi
 }
 
 bool Analyzer::is_pacing_idle_scope(const std::string_view name) {
-    // Intentional frame pacing (MaxTickRate / t.MaxFPS / Sleep) — not CPU hitch.
+    // Intentional frame pacing (MaxTickRate / t.MaxFPS / vblank) — not a CPU hitch.
     if (contains_ci(name, "IdleWait")) return true;
     if (contains_ci(name, "FEngineLoop::Idle")) return true;
     if (contains_ci(name, "FPlatformProcess::Sleep")) return true;
@@ -101,7 +101,58 @@ bool Analyzer::is_pacing_idle_scope(const std::string_view name) {
     if (contains_ci(name, "GameThread Idle")) return true;
     // UE often names the tick-rate wait timer exactly "Idle".
     if (name.size() == 4 && contains_ci(name, "Idle")) return true;
+    // SleepNoStats has no timer. The wait is this scope's exclusive time.
+    if (contains_ci(name, "UpdateTimeAndHandleMaxTickRate")) return true;
+    if (contains_ci(name, "WaitForVBlank")) return true;
+    if (contains_ci(name, "AssetDataGatherer") && contains_ci(name, "Sleep")) return true;
     return false;
+}
+
+bool Analyzer::is_threadpool_wait_scope(const std::string_view name) {
+    return contains_ci(name, "WaitForTasks") || contains_ci(name, "WaitUntilTasksComplete") || contains_ci(name, "BusyWaitUntilTasksComplete") || contains_ci(name, "LookingForWork");
+}
+
+std::vector<FrameSample> Analyzer::coalesce_frames(std::vector<FrameSample> frames, const double session_duration_ms) {
+    frames.erase(std::remove_if(frames.begin(), frames.end(), [&](const FrameSample& frame) {
+        const double duration = frame.duration_ms();
+        if (!(duration > 0.0) || !std::isfinite(frame.start_ms) || !std::isfinite(frame.end_ms)) return true;
+        // A single interval longer than the capture is not a frame.
+        if (session_duration_ms > 0.0 && duration > session_duration_ms + 50.0) return true;
+        return false;
+    }), frames.end());
+
+    if (frames.size() >= 2) {
+        std::vector<char> nested(frames.size(), 0);
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            int contained = 0;
+            for (std::size_t j = 0; j < frames.size(); ++j) {
+                if (i == j) continue;
+                const double mid = (frames[j].start_ms + frames[j].end_ms) * 0.5;
+                if (mid > frames[i].start_ms && mid < frames[i].end_ms) ++contained;
+            }
+            if (contained >= 3) nested[i] = 1;
+        }
+        std::vector<FrameSample> filtered;
+        filtered.reserve(frames.size());
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            if (!nested[i]) filtered.push_back(std::move(frames[i]));
+        }
+        frames = std::move(filtered);
+    }
+
+    std::sort(frames.begin(), frames.end(), [](const FrameSample& a, const FrameSample& b) {
+        if (a.start_ms != b.start_ms) return a.start_ms < b.start_ms;
+        return a.end_ms < b.end_ms;
+    });
+
+    std::vector<FrameSample> kept;
+    kept.reserve(frames.size());
+    for (const FrameSample& frame : frames) {
+        // The next real frame starts when the previous one ends. An overlapping copy starts earlier.
+        if (!kept.empty() && frame.start_ms < kept.back().end_ms - 1.0) continue;
+        kept.push_back(frame);
+    }
+    return kept;
 }
 
 FrameDiagnosis Analyzer::diagnose_frame(const Session& session, const FrameSample& frame) const {

@@ -75,6 +75,9 @@ struct Session {
     std::string scenario;
     std::string platform;
     double duration_ms = 0.0;
+    /** Inclusive analysis window. Equals the whole session unless a capture bookmark or Trace.File log trims it. */
+    double window_start_ms = 0.0;
+    double window_end_ms = 0.0;
     std::vector<FrameSample> frames;
     std::vector<TimelineEvent> events;
     std::unordered_map<std::string, double> counters;

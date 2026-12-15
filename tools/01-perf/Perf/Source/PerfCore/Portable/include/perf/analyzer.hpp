@@ -65,8 +65,15 @@ public:
     [[nodiscard]] static Distribution distribution(const std::vector<double>& values);
     [[nodiscard]] static double overlap_ms(double a_start, double a_end, double b_start, double b_end) noexcept;
     [[nodiscard]] static bool contains_ci(std::string_view haystack, std::string_view needle);
-    /** MaxTickRate / t.MaxFPS style sleep — not a real hitch. */
+    /** MaxTickRate / t.MaxFPS / vblank sleep — not a real hitch. Exclusive time is the wait. */
     [[nodiscard]] static bool is_pacing_idle_scope(std::string_view name);
+    /** Thread-pool park. Off the game, render, RHI and GPU timelines this is not frame work. */
+    [[nodiscard]] static bool is_threadpool_wait_scope(std::string_view name);
+    /**
+     * Drop a frame interval that covers other frames, then keep one non-overlapping sequence.
+     * A trace can emit one span longer than the capture plus extra copies of the same ticks.
+     */
+    [[nodiscard]] static std::vector<FrameSample> coalesce_frames(std::vector<FrameSample> frames, double session_duration_ms);
     /** Name overrides win (GC, loading, shaders, file IO); otherwise the thread's domain is kept. */
     [[nodiscard]] static Domain classify_scope(Domain thread_domain, std::string_view name);
     /** Frame order is preserved. Idle spans may arrive unsorted. */

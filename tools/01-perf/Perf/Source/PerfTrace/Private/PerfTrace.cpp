@@ -9,9 +9,12 @@
 #include "PerfSettings.h"
 #include "TraceServices/AnalysisService.h"
 #include "TraceServices/ITraceServicesModule.h"
+#include "ProfilingDebugging/MiscTrace.h"
 #include "TraceServices/Model/AnalysisSession.h"
+#include "TraceServices/Model/Bookmarks.h"
 #include "TraceServices/Model/Diagnostics.h"
 #include "TraceServices/Model/Frames.h"
+#include "TraceServices/Model/Log.h"
 #include "TraceServices/Model/Threads.h"
 #include "TraceServices/Model/TimingProfiler.h"
 #include "perf/analyzer.hpp"
@@ -183,6 +186,49 @@ bool FillHeader(const TraceServices::IAnalysisSession& Session, const FString& T
         if (!FMath::IsFinite(Frame.StartTime) || !FMath::IsFinite(Frame.EndTime) || Frame.EndTime <= Frame.StartTime) return;
         OutSession.frames.push_back({Frame.Index, Frame.StartTime * 1000.0, Frame.EndTime * 1000.0});
     });
+    const double SessionEndSec = Session.GetDurationSeconds();
+    double WindowStartSec = 0.0;
+    double WindowEndSec = SessionEndSec;
+    if (const TraceServices::IBookmarkProvider* Bookmarks = Session.ReadProvider<TraceServices::IBookmarkProvider>(TraceServices::GetBookmarkProviderName())) {
+        Bookmarks->EnumerateBookmarks(0.0, SessionEndSec, [&](const TraceServices::FBookmark& Bookmark) {
+            if (!Bookmark.Text) return;
+            if (FCString::Stristr(Bookmark.Text, TEXT("PerfCaptureStart"))) WindowStartSec = Bookmark.Time;
+            else if (WindowStartSec > 0.0 && FCString::Stristr(Bookmark.Text, TEXT("PerfCaptureEnd"))) WindowEndSec = Bookmark.Time;
+        });
+    }
+    if (WindowStartSec <= 0.0) {
+        if (const TraceServices::ILogProvider* Logs = Session.ReadProvider<TraceServices::ILogProvider>(TraceServices::GetLogProviderName())) {
+            double Started = -1.0;
+            double Stopped = -1.0;
+            Logs->EnumerateMessagesByIndex(0, Logs->GetMessageCount(), [&](const TraceServices::FLogMessageInfo& Message) {
+                if (!Message.Message) return;
+                if (FCString::Stristr(Message.Message, TEXT("Trace started"))) Started = Message.Time;
+                else if (Started >= 0.0 && FCString::Stristr(Message.Message, TEXT("Tracing stopped"))) Stopped = Message.Time;
+            });
+            if (Started >= 0.0) {
+                WindowStartSec = Started;
+                if (Stopped > Started) WindowEndSec = Stopped;
+            }
+        }
+    }
+    OutSession.window_start_ms = WindowStartSec * 1000.0;
+    OutSession.window_end_ms = FMath::Max(WindowEndSec, WindowStartSec) * 1000.0;
+    {
+        const int32 RawFrames = static_cast<int32>(OutSession.frames.size());
+        if (OutSession.window_end_ms > OutSession.window_start_ms) {
+            std::vector<zl::perf::FrameSample> InWindow;
+            InWindow.reserve(OutSession.frames.size());
+            for (const zl::perf::FrameSample& Frame : OutSession.frames) {
+                if (Frame.end_ms < OutSession.window_start_ms || Frame.start_ms > OutSession.window_end_ms) continue;
+                InWindow.push_back(Frame);
+            }
+            if (!InWindow.empty()) OutSession.frames = std::move(InWindow);
+        }
+        std::vector<zl::perf::FrameSample> Coalesced = zl::perf::Analyzer::coalesce_frames(OutSession.frames, OutSession.window_end_ms - OutSession.window_start_ms);
+        if (!Coalesced.empty()) OutSession.frames = std::move(Coalesced);
+        UE_LOG(LogPerf, Display, TEXT("Perf: frames %d -> %d, window %.0f-%.0f ms (session %.0f ms)"),
+               RawFrames, static_cast<int32>(OutSession.frames.size()), OutSession.window_start_ms, OutSession.window_end_ms, OutSession.duration_ms);
+    }
     if (OutSession.frames.empty()) {
         OutError = TEXT("The trace was parsed, but no frame provider data was found. Ensure the Frame trace channel is enabled.");
         return false;
@@ -251,27 +297,37 @@ bool ReduceTrace(const TraceServices::IAnalysisSession& Session, const FString& 
             }
             Accums.SetNum(Timers.Num());
 
-            const double DurationSec = Session.GetDurationSeconds();
+            const double WindowStartSec = OutSession.window_start_ms / 1000.0;
+            const double WindowEndSec = OutSession.window_end_ms > OutSession.window_start_ms ? OutSession.window_end_ms / 1000.0 : Session.GetDurationSeconds();
             const TraceServices::IThreadProvider& ThreadProvider = TraceServices::ReadThreadProvider(Session);
+            TSet<uint32> SeenTimelines;
             auto AccumulateTimeline = [&](const uint32 TimelineIndex, const zl::perf::Domain ThreadDomain) {
+                if (SeenTimelines.Contains(TimelineIndex)) return;
+                SeenTimelines.Add(TimelineIndex);
                 Timelines.Add({TimelineIndex, ThreadDomain});
                 TimingProvider->ReadTimeline(TimelineIndex, [&](const TraceServices::ITimingProfilerProvider::Timeline& Timeline) {
-                    ForEachClosedScope(Timeline, 0.0, DurationSec, [&](const uint32 TimerId, const double StartSec, const double EndSec, const double ExclusiveSec, const uint32) {
+                    ForEachClosedScope(Timeline, WindowStartSec, WindowEndSec, [&](const uint32 TimerId, const double StartSec, const double EndSec, const double ExclusiveSec, const uint32) {
                         ++ScopeCount;
                         if ((ScopeCount & ((1ull << 20) - 1ull)) == 0ull) {
                             UE_LOG(LogPerf, Display, TEXT("Perf: reduced %llu scopes so far"), ScopeCount);
                         }
                         if (TimerId >= static_cast<uint32>(Timers.Num())) return;
+                        const double ClampedStartSec = FMath::Max(StartSec, WindowStartSec);
+                        const double ClampedEndSec = FMath::Min(EndSec, WindowEndSec);
+                        if (ClampedEndSec <= ClampedStartSec) return;
                         const FTimerInfo& Info = Timers[TimerId];
-                        const double StartMs = StartSec * 1000.0;
-                        const double EndMs = EndSec * 1000.0;
-                        const double DurationMs = FMath::Max(0.0, EndMs - StartMs);
-                        const double ExclusiveMs = FMath::Max(0.0, ExclusiveSec * 1000.0);
+                        const double FullSec = FMath::Max(EndSec - StartSec, 1e-9);
+                        const double Fraction = FMath::Clamp((ClampedEndSec - ClampedStartSec) / FullSec, 0.0, 1.0);
+                        const double StartMs = ClampedStartSec * 1000.0;
+                        const double EndMs = ClampedEndSec * 1000.0;
+                        const double DurationMs = (ClampedEndSec - ClampedStartSec) * 1000.0;
+                        const double ExclusiveMs = FMath::Max(0.0, ExclusiveSec * 1000.0 * Fraction);
                         if (Info.bIdle && ThreadDomain == zl::perf::Domain::GameThread) {
                             Summary.game_thread_idle.push_back({StartMs, EndMs, ExclusiveMs});
                             return;
                         }
                         if (Info.bIdle) return;
+                        if (ThreadDomain != zl::perf::Domain::GameThread && zl::perf::Analyzer::is_threadpool_wait_scope(Info.Name)) return;
                         FTimerAccum& Accum = Accums[TimerId];
                         ++Accum.Count;
                         Accum.InclusiveMs += DurationMs;
@@ -343,6 +399,7 @@ bool ReduceTrace(const TraceServices::IAnalysisSession& Session, const FString& 
                     TimingProvider->ReadTimeline(Ref.Index, [&](const TraceServices::ITimingProfilerProvider::Timeline& Timeline) {
                         ForEachClosedScope(Timeline, StartSec, EndSec, [&](const uint32 TimerId, const double StartSecScope, const double EndSecScope, const double, const uint32 Depth) {
                             if (TimerId >= static_cast<uint32>(Timers.Num()) || Timers[TimerId].bIdle) return;
+                            if (Ref.Domain != zl::perf::Domain::GameThread && zl::perf::Analyzer::is_threadpool_wait_scope(Timers[TimerId].Name)) return;
                             const double StartMs = StartSecScope * 1000.0;
                             const double EndMs = EndSecScope * 1000.0;
                             const double Overlap = zl::perf::Analyzer::overlap_ms(Load.start_ms, Load.end_ms, StartMs, EndMs);
@@ -484,12 +541,15 @@ public:
             OutError = FString::Printf(TEXT("Failed to exec: %s"), *Command);
             return false;
         }
+        TRACE_BOOKMARK(TEXT("PerfCaptureStart"));
         return true;
     }
 
     void StopCapture() override
     {
-        if (GEngine) GEngine->Exec(nullptr, TEXT("Trace.Stop"));
+        if (!GEngine) return;
+        TRACE_BOOKMARK(TEXT("PerfCaptureEnd"));
+        GEngine->Exec(nullptr, TEXT("Trace.Stop"));
     }
 };
 
