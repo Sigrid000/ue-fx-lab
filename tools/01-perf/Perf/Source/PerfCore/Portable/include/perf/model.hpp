@@ -7,9 +7,11 @@
 #include <unordered_map>
 #include <vector>
 
-// When built inside UnrealEditor-PerfCore.dll, export symbols other modules call.
+// When built inside the UE module DLL, export symbols other modules call.
 #if defined(PERFCORE_API)
 #define ZLPERF_PORTABLE_API PERFCORE_API
+#elif defined(ZLPERFGUARDCORE_API)
+#define ZLPERF_PORTABLE_API ZLPERFGUARDCORE_API
 #else
 #define ZLPERF_PORTABLE_API
 #endif
@@ -128,7 +130,10 @@ struct Finding {
 
 struct FrameDiagnosis {
     std::uint64_t frame_index = 0;
+    /** Busy work in the frame (wall minus pacing idle). Used for hitch / ranking. */
     double frame_ms = 0.0;
+    /** Raw Game-frame wall interval (includes MaxTickRate / IdleWait sleep). */
+    double wall_ms = 0.0;
     std::unordered_map<Domain, double> domain_ms;
     std::vector<std::uint64_t> event_ids;
 };
@@ -138,7 +143,10 @@ struct Report {
     std::string build_id;
     std::string scenario;
     std::string platform;
+    /** Busy frame time (idle/wait for tick-rate removed). Primary hitch / budget metric. */
     Distribution frame_time;
+    /** Raw wall-clock Game frame interval (includes intentional pacing sleep). */
+    Distribution frame_interval;
     std::size_t hitch_25_count = 0;
     std::size_t hitch_33_count = 0;
     std::size_t hitch_50_count = 0;

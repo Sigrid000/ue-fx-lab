@@ -2,7 +2,7 @@
 
 #include "Modules/ModuleManager.h"
 
-DECLARE_LOG_CATEGORY_EXTERN(LogPerf, Log, All);
+PERFCORE_API DECLARE_LOG_CATEGORY_EXTERN(LogPerf, Log, All);
 
 class FPerfCoreModule final : public IModuleInterface
 {

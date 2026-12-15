@@ -2,8 +2,11 @@
 
 #include "Async/Async.h"
 #include "Engine/Engine.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/Paths.h"
+#include "PerfCore.h"
 #include "PerfService.h"
+#include "PerfSettings.h"
 #include "TraceServices/AnalysisService.h"
 #include "TraceServices/ITraceServicesModule.h"
 #include "TraceServices/Model/AnalysisSession.h"
@@ -11,8 +14,16 @@
 #include "TraceServices/Model/Frames.h"
 #include "TraceServices/Model/Threads.h"
 #include "TraceServices/Model/TimingProfiler.h"
+#include "perf/analyzer.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
 
 namespace {
+
+constexpr int32 GEvidencePerFrame = 32;
+constexpr int32 GSampleCap = 64;
 
 zl::perf::Domain DomainForThread(const FString& ThreadName)
 {
@@ -30,146 +41,427 @@ std::string ToUtf8(const FString& Value)
     return std::string(Conv.Get(), static_cast<std::size_t>(Conv.Length()));
 }
 
+std::atomic<bool>& AnalysisInFlight()
+{
+    static std::atomic<bool> Flag{false};
+    return Flag;
+}
+
+bool AcquireAnalysis()
+{
+    bool Expected = false;
+    return AnalysisInFlight().compare_exchange_strong(Expected, true);
+}
+
+zl::perf::AnalyzerConfig MakeConfig()
+{
+    const UPerfSettings* Settings = GetDefault<UPerfSettings>();
+    zl::perf::AnalyzerConfig Config;
+    Config.target_frame_ms = Settings->TargetFrameMs;
+    Config.hitch_warning_ms = Settings->HitchWarningMs;
+    Config.hitch_high_ms = Settings->HitchHighMs;
+    Config.hitch_critical_ms = Settings->HitchCriticalMs;
+    Config.max_hotspots = static_cast<std::size_t>(FMath::Max(1, Settings->MaxHotspots));
+    return Config;
+}
+
+struct FTimerInfo
+{
+    std::string Name;
+    bool bIdle = false;
+    bool bSpecial = false;
+    zl::perf::Domain Special = zl::perf::Domain::Other;
+};
+
+struct FTimerAccum
+{
+    zl::perf::Domain Domain = zl::perf::Domain::Other;
+    uint64 Count = 0;
+    double InclusiveMs = 0.0;
+    double ExclusiveMs = 0.0;
+    double MaxMs = 0.0;
+    TArray<double> Samples;
+};
+
+struct FTimelineRef
+{
+    uint32 Index = 0;
+    zl::perf::Domain Domain = zl::perf::Domain::Other;
+};
+
+struct FKeptScope
+{
+    double OverlapMs = 0.0;
+    uint32 TimerId = 0;
+    double StartMs = 0.0;
+    double EndMs = 0.0;
+    uint32 Depth = 0;
+    zl::perf::Domain Domain = zl::perf::Domain::Other;
+};
+
+void NoteSample(FTimerAccum& Accum, const double Ms)
+{
+    if (Accum.Samples.Num() < GSampleCap) {
+        Accum.Samples.Add(Ms);
+        return;
+    }
+    const uint64 Slot = (Accum.Count * 0x9E3779B97F4A7C15ull) % static_cast<uint64>(Accum.Count);
+    if (Slot < static_cast<uint64>(GSampleCap)) Accum.Samples[static_cast<int32>(Slot)] = Ms;
+}
+
+void KeepScope(TArray<FKeptScope>& Bag, FKeptScope Item)
+{
+    if (Bag.Num() < GEvidencePerFrame) {
+        Bag.Add(MoveTemp(Item));
+        return;
+    }
+    int32 MinIndex = 0;
+    for (int32 Index = 1; Index < Bag.Num(); ++Index) {
+        if (Bag[Index].OverlapMs < Bag[MinIndex].OverlapMs) MinIndex = Index;
+    }
+    if (Item.OverlapMs > Bag[MinIndex].OverlapMs) Bag[MinIndex] = MoveTemp(Item);
+}
+
+// Enter/leave walks one scope at a time. The range callback buffers a whole depth-0 tree first,
+// which is how a multi-million-scope trace was being copied onto the game thread.
+template <typename OnClose>
+void ForEachClosedScope(const TraceServices::ITimingProfilerProvider::Timeline& Timeline, const double StartSec, const double EndSec, OnClose&& OnCloseFn)
+{
+    struct FOpen
+    {
+        uint32 TimerId = 0;
+        double StartSec = 0.0;
+        double ChildSec = 0.0;
+    };
+    TArray<FOpen> Stack;
+    Stack.Reserve(48);
+    Timeline.EnumerateEvents(StartSec, EndSec, [&](const bool bEnter, const double Time, const TraceServices::FTimingProfilerEvent& Event) -> TraceServices::EEventEnumerate {
+        if (bEnter) {
+            Stack.Add({Event.TimerIndex, Time, 0.0});
+            return TraceServices::EEventEnumerate::Continue;
+        }
+        if (Stack.Num() == 0) return TraceServices::EEventEnumerate::Continue;
+        const FOpen Done = Stack.Last();
+        Stack.Pop(EAllowShrinking::No);
+        if (!FMath::IsFinite(Time) || !FMath::IsFinite(Done.StartSec)) return TraceServices::EEventEnumerate::Continue;
+        const double Duration = FMath::Max(0.0, Time - Done.StartSec);
+        const double Exclusive = FMath::Max(0.0, Duration - Done.ChildSec);
+        if (Stack.Num() > 0) Stack.Last().ChildSec += Duration;
+        OnCloseFn(Done.TimerId, Done.StartSec, Time, Exclusive, static_cast<uint32>(Stack.Num()));
+        return TraceServices::EEventEnumerate::Continue;
+    });
+}
+
+bool FillHeader(const TraceServices::IAnalysisSession& Session, const FString& TracePath, zl::perf::Session& OutSession, FString& OutError)
+{
+    OutSession = {};
+    OutSession.name = ToUtf8(FPaths::GetBaseFilename(TracePath));
+    OutSession.source = ToUtf8(TracePath);
+    OutSession.duration_ms = Session.GetDurationSeconds() * 1000.0;
+
+    if (const TraceServices::IDiagnosticsProvider* DiagnosticsProvider = TraceServices::ReadDiagnosticsProvider(Session)) {
+        if (DiagnosticsProvider->IsSessionInfoAvailable()) {
+            const TraceServices::FSessionInfo& Info = DiagnosticsProvider->GetSessionInfo();
+            OutSession.platform = ToUtf8(Info.Platform);
+            OutSession.build_id = ToUtf8(Info.BuildVersion);
+            if (Info.Changelist != 0) OutSession.build_id += " CL" + std::to_string(Info.Changelist);
+            if (!Info.ProjectName.IsEmpty()) OutSession.scenario = ToUtf8(Info.ProjectName);
+        }
+    }
+
+    const TraceServices::IFrameProvider& FrameProvider = TraceServices::ReadFrameProvider(Session);
+    ETraceFrameType SelectedType = TraceFrameType_Game;
+    uint64 FrameCount = FrameProvider.GetFrameCount(SelectedType);
+    if (FrameCount == 0) {
+        const ETraceFrameType Alternate = TraceFrameType_Rendering;
+        if (FrameProvider.GetFrameCount(Alternate) > 0) {
+            SelectedType = Alternate;
+            FrameCount = FrameProvider.GetFrameCount(Alternate);
+        }
+    }
+    FrameProvider.EnumerateFrames(SelectedType, uint64(0), FrameCount, [&](const TraceServices::FFrame& Frame) {
+        if (!FMath::IsFinite(Frame.StartTime) || !FMath::IsFinite(Frame.EndTime) || Frame.EndTime <= Frame.StartTime) return;
+        OutSession.frames.push_back({Frame.Index, Frame.StartTime * 1000.0, Frame.EndTime * 1000.0});
+    });
+    if (OutSession.frames.empty()) {
+        OutError = TEXT("The trace was parsed, but no frame provider data was found. Ensure the Frame trace channel is enabled.");
+        return false;
+    }
+    return true;
+}
+
+TSharedPtr<TraceServices::IAnalysisService> LoadAnalysisService(FString& OutError)
+{
+    ITraceServicesModule& TraceModule = FModuleManager::LoadModuleChecked<ITraceServicesModule>(TEXT("TraceServices"));
+    TSharedPtr<TraceServices::IAnalysisService> AnalysisService = TraceModule.GetAnalysisService();
+    if (!AnalysisService) AnalysisService = TraceModule.CreateAnalysisService();
+    if (!AnalysisService) OutError = TEXT("TraceServices analysis service is unavailable.");
+    return AnalysisService;
+}
+
+// StartAnalysis runs module hooks (ChaosVD asserts it is on the game thread). The file itself is parsed on TraceAnalysis.
+TSharedPtr<const TraceServices::IAnalysisSession> StartTrace(const FString& TracePath, FString& OutError)
+{
+    if (!IsInGameThread()) {
+        OutError = TEXT("Trace session startup must run on the game thread.");
+        return nullptr;
+    }
+    if (!FPaths::FileExists(TracePath)) {
+        OutError = FString::Printf(TEXT("Trace file does not exist: %s"), *TracePath);
+        return nullptr;
+    }
+    TSharedPtr<TraceServices::IAnalysisService> AnalysisService = LoadAnalysisService(OutError);
+    if (!AnalysisService) return nullptr;
+    TSharedPtr<const TraceServices::IAnalysisSession> Session = AnalysisService->StartAnalysis(*TracePath);
+    if (!Session) OutError = TEXT("TraceServices failed to start analysis of the .utrace file.");
+    return Session;
+}
+
+bool ReduceTrace(const TraceServices::IAnalysisSession& Session, const FString& TracePath, const zl::perf::AnalyzerConfig& Config, FString& OutError)
+{
+    const double Started = FPlatformTime::Seconds();
+    zl::perf::Session OutSession;
+    zl::perf::TraceSummary Summary;
+    std::vector<zl::perf::FrameDiagnosis> Worst;
+    std::vector<zl::perf::TimelineEvent> Evidence;
+
+    {
+        TraceServices::FAnalysisSessionReadScope ReadScope(Session);
+        if (!FillHeader(Session, TracePath, OutSession, OutError)) return false;
+
+        const TraceServices::ITimingProfilerProvider* TimingProvider = TraceServices::ReadTimingProfilerProvider(Session);
+        TArray<FTimerInfo> Timers;
+        TArray<FTimerAccum> Accums;
+        TArray<FTimelineRef> Timelines;
+        uint64 ScopeCount = 0;
+
+        if (TimingProvider) {
+            {
+                const TraceServices::ITimingProfilerTimerReader& Reader = TimingProvider->GetTimerReader();
+                Timers.Reserve(static_cast<int32>(Reader.GetTimerCount()));
+                for (uint32 TimerId = 0; TimerId < Reader.GetTimerCount(); ++TimerId) {
+                    FTimerInfo& Info = Timers.AddDefaulted_GetRef();
+                    const TraceServices::FTimingProfilerTimer* Timer = Reader.GetTimer(TimerId);
+                    Info.Name = ToUtf8(Timer && Timer->Name ? FString(Timer->Name) : FString::Printf(TEXT("Timer_%u"), TimerId));
+                    Info.bIdle = zl::perf::Analyzer::is_pacing_idle_scope(Info.Name);
+                    const zl::perf::Domain Special = zl::perf::Analyzer::classify_scope(zl::perf::Domain::Other, Info.Name);
+                    Info.bSpecial = Special != zl::perf::Domain::Other;
+                    Info.Special = Special;
+                }
+            }
+            Accums.SetNum(Timers.Num());
+
+            const double DurationSec = Session.GetDurationSeconds();
+            const TraceServices::IThreadProvider& ThreadProvider = TraceServices::ReadThreadProvider(Session);
+            auto AccumulateTimeline = [&](const uint32 TimelineIndex, const zl::perf::Domain ThreadDomain) {
+                Timelines.Add({TimelineIndex, ThreadDomain});
+                TimingProvider->ReadTimeline(TimelineIndex, [&](const TraceServices::ITimingProfilerProvider::Timeline& Timeline) {
+                    ForEachClosedScope(Timeline, 0.0, DurationSec, [&](const uint32 TimerId, const double StartSec, const double EndSec, const double ExclusiveSec, const uint32) {
+                        ++ScopeCount;
+                        if ((ScopeCount & ((1ull << 20) - 1ull)) == 0ull) {
+                            UE_LOG(LogPerf, Display, TEXT("Perf: reduced %llu scopes so far"), ScopeCount);
+                        }
+                        if (TimerId >= static_cast<uint32>(Timers.Num())) return;
+                        const FTimerInfo& Info = Timers[TimerId];
+                        const double StartMs = StartSec * 1000.0;
+                        const double EndMs = EndSec * 1000.0;
+                        const double DurationMs = FMath::Max(0.0, EndMs - StartMs);
+                        const double ExclusiveMs = FMath::Max(0.0, ExclusiveSec * 1000.0);
+                        if (Info.bIdle && ThreadDomain == zl::perf::Domain::GameThread) {
+                            Summary.game_thread_idle.push_back({StartMs, EndMs, ExclusiveMs});
+                            return;
+                        }
+                        if (Info.bIdle) return;
+                        FTimerAccum& Accum = Accums[TimerId];
+                        ++Accum.Count;
+                        Accum.InclusiveMs += DurationMs;
+                        Accum.ExclusiveMs += ExclusiveMs;
+                        Accum.MaxMs = FMath::Max(Accum.MaxMs, DurationMs);
+                        NoteSample(Accum, DurationMs);
+                        if (Info.bSpecial) Accum.Domain = Info.Special;
+                        else Accum.Domain = ThreadDomain;
+                    });
+                });
+            };
+
+            ThreadProvider.EnumerateThreads([&](const TraceServices::FThreadInfo& Thread) {
+                uint32 TimelineIndex = 0;
+                if (!TimingProvider->GetCpuThreadTimelineIndex(Thread.Id, TimelineIndex)) return;
+                const FString ThreadName = Thread.Name ? FString(Thread.Name) : FString::Printf(TEXT("Thread_%u"), Thread.Id);
+                AccumulateTimeline(TimelineIndex, DomainForThread(ThreadName));
+            });
+            TimingProvider->EnumerateGpuQueues([&](const TraceServices::FGpuQueueInfo& Queue) {
+                AccumulateTimeline(Queue.TimelineIndex, zl::perf::Domain::GPU);
+            });
+
+            Summary.scopes.reserve(static_cast<std::size_t>(Timers.Num()));
+            for (int32 TimerId = 0; TimerId < Timers.Num(); ++TimerId) {
+                const FTimerAccum& Accum = Accums[TimerId];
+                if (Accum.Count == 0) continue;
+                std::vector<double> Samples;
+                Samples.reserve(static_cast<std::size_t>(Accum.Samples.Num()));
+                for (const double Sample : Accum.Samples) Samples.push_back(Sample);
+                zl::perf::ScopeRollup Rollup;
+                Rollup.name = Timers[TimerId].Name;
+                Rollup.domain = Timers[TimerId].bSpecial ? Timers[TimerId].Special : Accum.Domain;
+                Rollup.occurrences = Accum.Count;
+                Rollup.inclusive_ms = Accum.InclusiveMs;
+                Rollup.exclusive_ms = Accum.ExclusiveMs;
+                Rollup.max_ms = Accum.MaxMs;
+                Rollup.p95_ms = zl::perf::Analyzer::distribution(Samples).p95;
+                Summary.scopes.push_back(std::move(Rollup));
+            }
+
+            std::vector<zl::perf::FrameLoad> Ranked = zl::perf::Analyzer::frame_loads(OutSession.frames, Summary.game_thread_idle);
+            const std::size_t WorstCount = std::min(Config.worst_frame_count, Ranked.size());
+            if (WorstCount == 0) {
+                Ranked.clear();
+            } else {
+                std::partial_sort(Ranked.begin(), Ranked.begin() + static_cast<std::ptrdiff_t>(WorstCount), Ranked.end(),
+                                  [](const zl::perf::FrameLoad& A, const zl::perf::FrameLoad& B) { return A.busy_ms > B.busy_ms; });
+                Ranked.resize(WorstCount);
+            }
+            const int32 WorstNum = static_cast<int32>(Ranked.size());
+            Worst.reserve(Ranked.size());
+            TArray<TArray<FKeptScope>> Bags;
+            Bags.SetNum(WorstNum);
+            for (const zl::perf::FrameLoad& Load : Ranked) {
+                zl::perf::FrameDiagnosis Diagnosis;
+                Diagnosis.frame_index = Load.index;
+                Diagnosis.wall_ms = Load.wall_ms;
+                Diagnosis.frame_ms = Load.busy_ms;
+                Worst.push_back(std::move(Diagnosis));
+            }
+            UE_LOG(LogPerf, Display, TEXT("Perf: %llu scopes, %d idle spans, diagnosing %d frames"),
+                   ScopeCount, static_cast<int32>(Summary.game_thread_idle.size()), WorstNum);
+
+            for (int32 FrameIdx = 0; FrameIdx < WorstNum; ++FrameIdx) {
+                const zl::perf::FrameLoad& Load = Ranked[FrameIdx];
+                const double StartSec = Load.start_ms / 1000.0;
+                const double EndSec = Load.end_ms / 1000.0;
+                for (const FTimelineRef& Ref : Timelines) {
+                    TimingProvider->ReadTimeline(Ref.Index, [&](const TraceServices::ITimingProfilerProvider::Timeline& Timeline) {
+                        ForEachClosedScope(Timeline, StartSec, EndSec, [&](const uint32 TimerId, const double StartSecScope, const double EndSecScope, const double, const uint32 Depth) {
+                            if (TimerId >= static_cast<uint32>(Timers.Num()) || Timers[TimerId].bIdle) return;
+                            const double StartMs = StartSecScope * 1000.0;
+                            const double EndMs = EndSecScope * 1000.0;
+                            const double Overlap = zl::perf::Analyzer::overlap_ms(Load.start_ms, Load.end_ms, StartMs, EndMs);
+                            if (Overlap <= 0.0) return;
+                            const FTimerInfo& Info = Timers[TimerId];
+                            const zl::perf::Domain ScopeDomain = Info.bSpecial ? Info.Special : Ref.Domain;
+                            if (Depth == 0 || Info.bSpecial) Worst[FrameIdx].domain_ms[ScopeDomain] += Overlap;
+                            KeepScope(Bags[FrameIdx], {Overlap, TimerId, StartMs, EndMs, Depth, ScopeDomain});
+                        });
+                    });
+                }
+            }
+
+            uint64 NextId = 1;
+            for (int32 FrameIdx = 0; FrameIdx < Bags.Num(); ++FrameIdx) {
+                for (const FKeptScope& Kept : Bags[FrameIdx]) {
+                    if (Kept.TimerId >= static_cast<uint32>(Timers.Num())) continue;
+                    const uint64 Id = NextId++;
+                    zl::perf::TimelineEvent Event;
+                    Event.id = Id;
+                    Event.name = Timers[Kept.TimerId].Name;
+                    Event.domain = Kept.Domain;
+                    Event.start_ms = Kept.StartMs;
+                    Event.end_ms = Kept.EndMs;
+                    Event.depth = Kept.Depth;
+                    Evidence.push_back(std::move(Event));
+                    Worst[FrameIdx].event_ids.push_back(Id);
+                }
+            }
+        }
+    }
+
+    zl::perf::Report Report = zl::perf::Analyzer(Config).analyze_summary(OutSession, Summary, std::move(Worst), Evidence);
+    FPerfService::Get().SetLastReport(std::move(Report));
+    UE_LOG(LogPerf, Display, TEXT("Perf: analysis finished in %.2fs (%d frames, %d hotspots)"),
+           FPlatformTime::Seconds() - Started, static_cast<int32>(OutSession.frames.size()), static_cast<int32>(Summary.scopes.size()));
+    return true;
+}
+
 class FPerfTraceModule final : public IPerfTraceModule
 {
 public:
     bool ReadTrace(const FString& TracePath, zl::perf::Session& OutSession, FString& OutError) override
     {
-        if (!FPaths::FileExists(TracePath)) {
-            OutError = FString::Printf(TEXT("Trace file does not exist: %s"), *TracePath);
+        if (!AcquireAnalysis()) {
+            OutError = TEXT("An analysis is already running.");
             return false;
         }
-
-        ITraceServicesModule& TraceModule = FModuleManager::LoadModuleChecked<ITraceServicesModule>(TEXT("TraceServices"));
-        TSharedPtr<TraceServices::IAnalysisService> AnalysisService = TraceModule.GetAnalysisService();
-        if (!AnalysisService) AnalysisService = TraceModule.CreateAnalysisService();
-        if (!AnalysisService) {
-            OutError = TEXT("TraceServices analysis service is unavailable.");
-            return false;
-        }
-
-        TSharedPtr<const TraceServices::IAnalysisSession> Session = AnalysisService->Analyze(*TracePath);
+        TSharedPtr<const TraceServices::IAnalysisSession> Session = StartTrace(TracePath, OutError);
         if (!Session) {
-            OutError = TEXT("TraceServices failed to analyze the .utrace file.");
+            AnalysisInFlight().store(false);
             return false;
         }
-
-        // All IAnalysisSession reads (GetDurationSeconds, ReadProvider, Enumerate*, …) require an
-        // active FAnalysisSessionReadScope. Creating it after the first read asserts with
-        // "Trying to read from session outside of a ReadScope".
-        TraceServices::FAnalysisSessionReadScope ReadScope(*Session);
-
-        OutSession = {};
-        OutSession.name = ToUtf8(FPaths::GetBaseFilename(TracePath));
-        OutSession.source = ToUtf8(TracePath);
-        OutSession.duration_ms = Session->GetDurationSeconds() * 1000.0;
-
-        // Use official TraceServices helpers — guessing provider FNames often returns nullptr
-        // (empty hotspots / empty worst-frame domains) even when the .utrace has CPU/GPU data.
-        if (const TraceServices::IDiagnosticsProvider* DiagnosticsProvider = TraceServices::ReadDiagnosticsProvider(*Session)) {
-            if (DiagnosticsProvider->IsSessionInfoAvailable()) {
-                const TraceServices::FSessionInfo& Info = DiagnosticsProvider->GetSessionInfo();
-                OutSession.platform = ToUtf8(Info.Platform);
-                OutSession.build_id = ToUtf8(Info.BuildVersion);
-                if (Info.Changelist != 0) {
-                    OutSession.build_id += " CL" + std::to_string(Info.Changelist);
-                }
-                if (!Info.ProjectName.IsEmpty()) OutSession.scenario = ToUtf8(Info.ProjectName);
-            }
-        }
-
-        const TraceServices::IFrameProvider& FrameProvider = TraceServices::ReadFrameProvider(*Session);
+        Session->Wait();
+        bool bOk = false;
         {
-            // ETraceFrameType lives in global scope (MiscTrace.h), not TraceServices::
-            ETraceFrameType SelectedType = TraceFrameType_Game;
-            uint64 FrameCount = FrameProvider.GetFrameCount(SelectedType);
-            if (FrameCount == 0) {
-                const ETraceFrameType Alternate = TraceFrameType_Rendering;
-                if (FrameProvider.GetFrameCount(Alternate) > 0) {
-                    SelectedType = Alternate;
-                    FrameCount = FrameProvider.GetFrameCount(Alternate);
-                }
-            }
-            FrameProvider.EnumerateFrames(SelectedType, uint64(0), FrameCount, [&](const TraceServices::FFrame& Frame) {
-                // Incomplete frames keep EndTime = +inf until EndFrame (see TraceServices Frames.cpp).
-                // Including them makes average/max/worst-frame report "inf ms".
-                if (!FMath::IsFinite(Frame.StartTime) || !FMath::IsFinite(Frame.EndTime) || Frame.EndTime <= Frame.StartTime) {
-                    return;
-                }
-                OutSession.frames.push_back({Frame.Index, Frame.StartTime * 1000.0, Frame.EndTime * 1000.0});
-            });
+            TraceServices::FAnalysisSessionReadScope ReadScope(*Session);
+            bOk = FillHeader(*Session, TracePath, OutSession, OutError);
         }
-
-        const TraceServices::IThreadProvider& ThreadProvider = TraceServices::ReadThreadProvider(*Session);
-        const TraceServices::ITimingProfilerProvider* TimingProvider = TraceServices::ReadTimingProfilerProvider(*Session);
-
-        if (TimingProvider) {
-            TMap<uint32, FString> TimerNames;
-            TimingProvider->ReadTimers([&](const TraceServices::ITimingProfilerTimerReader& Reader) {
-                for (uint32 TimerId = 0; TimerId < Reader.GetTimerCount(); ++TimerId) {
-                    if (const TraceServices::FTimingProfilerTimer* Timer = Reader.GetTimer(TimerId)) {
-                        TimerNames.Add(TimerId, Timer->Name ? FString(Timer->Name) : FString::Printf(TEXT("Timer_%u"), TimerId));
-                    }
-                }
-            });
-
-            uint64 NextEventId = 1;
-            ThreadProvider.EnumerateThreads([&](const TraceServices::FThreadInfo& Thread) {
-                uint32 TimelineIndex = 0;
-                if (!TimingProvider->GetCpuThreadTimelineIndex(Thread.Id, TimelineIndex)) return;
-                const FString ThreadName = Thread.Name ? FString(Thread.Name) : FString::Printf(TEXT("Thread_%u"), Thread.Id);
-                const zl::perf::Domain Domain = DomainForThread(ThreadName);
-                TimingProvider->ReadTimeline(TimelineIndex, [&](const TraceServices::ITimingProfilerProvider::Timeline& Timeline) {
-                    Timeline.EnumerateEvents(0.0, Session->GetDurationSeconds(),
-                        [&](double Start, double End, uint32 Depth, const TraceServices::FTimingProfilerEvent& Event) {
-                            const FString* TimerName = TimerNames.Find(Event.TimerIndex);
-                            const FString Name = TimerName ? *TimerName : FString::Printf(TEXT("Timer_%u"), Event.TimerIndex);
-                            OutSession.events.push_back({NextEventId++, ToUtf8(Name), Domain, Thread.Id, ToUtf8(ThreadName),
-                                                        Start * 1000.0, End * 1000.0, Depth});
-                            return TraceServices::EEventEnumerate::Continue;
-                        });
-                });
-            });
-
-            TimingProvider->EnumerateGpuQueues([&](const TraceServices::FGpuQueueInfo& Queue) {
-                TimingProvider->ReadTimeline(Queue.TimelineIndex, [&](const TraceServices::ITimingProfilerProvider::Timeline& Timeline) {
-                    Timeline.EnumerateEvents(0.0, Session->GetDurationSeconds(),
-                        [&](double Start, double End, uint32 Depth, const TraceServices::FTimingProfilerEvent& Event) {
-                            const FString* TimerName = TimerNames.Find(Event.TimerIndex);
-                            const FString Name = TimerName ? *TimerName : FString::Printf(TEXT("GPU_Timer_%u"), Event.TimerIndex);
-                            const FString QueueName = Queue.Name ? FString(Queue.Name) : TEXT("GPU");
-                            OutSession.events.push_back({NextEventId++, ToUtf8(Name), zl::perf::Domain::GPU,
-                                                        0x80000000u | Queue.Id, ToUtf8(QueueName), Start * 1000.0, End * 1000.0, Depth});
-                            return TraceServices::EEventEnumerate::Continue;
-                        });
-                });
-            });
-        }
-
-        if (OutSession.frames.empty()) {
-            OutError = TEXT("The trace was parsed, but no frame provider data was found. Ensure the Frame trace channel is enabled.");
-            return false;
-        }
-        return true;
+        AnalysisInFlight().store(false);
+        return bOk;
     }
 
     bool AnalyzeTrace(const FString& TracePath, FString& OutError) override
     {
-        zl::perf::Session Session;
-        if (!ReadTrace(TracePath, Session, OutError)) return false;
-        FPerfService::Get().SetLastReport(FPerfService::Get().Analyze(Session));
-        return true;
+        if (!AcquireAnalysis()) {
+            OutError = TEXT("An analysis is already running.");
+            return false;
+        }
+        UE_LOG(LogPerf, Display, TEXT("Perf: reading %s"), *FPaths::GetCleanFilename(TracePath));
+        TSharedPtr<const TraceServices::IAnalysisSession> Session = StartTrace(TracePath, OutError);
+        if (!Session) {
+            AnalysisInFlight().store(false);
+            return false;
+        }
+        Session->Wait();
+        const zl::perf::AnalyzerConfig Config = MakeConfig();
+        const bool bOk = ReduceTrace(*Session, TracePath, Config, OutError);
+        Session.Reset();
+        AnalysisInFlight().store(false);
+        return bOk;
     }
 
     void AnalyzeTraceAsync(const FString& TracePath, TFunction<void(bool, FString)> Completion) override
     {
-        // TraceServices::Analyze (and ChaosVD / AudioInsights session hooks) MUST run on the
-        // game thread. Doing this on ThreadPool triggers IsInGameThread ensures / crashes with
-        // "Trying to read from session outside of a ReadScope".
-        AsyncTask(ENamedThreads::GameThread, [TracePath, Completion = MoveTemp(Completion)]() mutable {
-            FString Error;
-            const bool bSuccess = IPerfTraceModule::Get().AnalyzeTrace(TracePath, Error);
-            if (Completion) Completion(bSuccess, MoveTemp(Error));
+        if (!IsInGameThread()) {
+            AsyncTask(ENamedThreads::GameThread, [TracePath, Completion = MoveTemp(Completion)]() mutable {
+                IPerfTraceModule::Get().AnalyzeTraceAsync(TracePath, MoveTemp(Completion));
+            });
+            return;
+        }
+
+        if (!AcquireAnalysis()) {
+            if (Completion) Completion(false, TEXT("An analysis is already running."));
+            return;
+        }
+
+        UE_LOG(LogPerf, Display, TEXT("Perf: reading %s on a background thread"), *FPaths::GetCleanFilename(TracePath));
+        FString Error;
+        TSharedPtr<const TraceServices::IAnalysisSession> Session = StartTrace(TracePath, Error);
+        if (!Session) {
+            AnalysisInFlight().store(false);
+            if (Completion) Completion(false, MoveTemp(Error));
+            return;
+        }
+
+        // GThreadPool / task-graph workers are the engine's pool, not a pool this plugin creates.
+        // StartAnalysis has already returned; Wait() only joins the TraceAnalysis thread.
+        const zl::perf::AnalyzerConfig Config = MakeConfig();
+        AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [Session = MoveTemp(Session), TracePath, Config, Completion = MoveTemp(Completion)]() mutable {
+            Session->Wait();
+            FString WorkerError;
+            const bool bOk = ReduceTrace(*Session, TracePath, Config, WorkerError);
+            // Release the session on the game thread. Provider teardown is part of session startup's contract.
+            AsyncTask(ENamedThreads::GameThread, [Session = MoveTemp(Session), bOk, WorkerError = MoveTemp(WorkerError), Completion = MoveTemp(Completion)]() mutable {
+                Session.Reset();
+                AnalysisInFlight().store(false);
+                if (Completion) Completion(bOk, MoveTemp(WorkerError));
+            });
         });
     }
 
@@ -179,7 +471,6 @@ public:
             OutError = TEXT("GEngine is not available; capture can only start in a running editor/game process.");
             return false;
         }
-        // Trace.File fails if Saved/Profiling/<name>.utrace already exists; callers should pass a unique name.
         const FString SafeName = FileName.IsEmpty() ? TEXT("PerfCapture") : FileName;
         const FString FullPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Profiling"), SafeName + TEXT(".utrace"));
         if (FPaths::FileExists(FullPath)) {

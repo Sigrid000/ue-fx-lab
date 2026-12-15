@@ -84,6 +84,7 @@ std::string report_to_json(const Report& report, const bool pretty)
     w.nl(1); w.stream_ << "\"scenario\":"; w.str(report.scenario); w.stream_ << ',';
     w.nl(1); w.stream_ << "\"platform\":"; w.str(report.platform); w.stream_ << ',';
     w.nl(1); w.stream_ << "\"frame_time\":"; write_distribution(w, report.frame_time, 1); w.stream_ << ',';
+    w.nl(1); w.stream_ << "\"frame_interval\":"; write_distribution(w, report.frame_interval, 1); w.stream_ << ',';
 
     w.nl(1); w.stream_ << "\"hitches\":{";
     w.stream_ << "\"over_25\":" << report.hitch_25_count
@@ -129,7 +130,8 @@ std::string report_to_json(const Report& report, const bool pretty)
     for (std::size_t i = 0; i < report.worst_frames.size(); ++i) {
         const auto& frame = report.worst_frames[i];
         if (i) w.stream_ << ',';
-        w.nl(2); w.stream_ << "{\"frame_index\":" << frame.frame_index << ",\"frame_ms\":" << frame.frame_ms << ",\"domains\":{";
+        w.nl(2); w.stream_ << "{\"frame_index\":" << frame.frame_index << ",\"frame_ms\":" << frame.frame_ms
+                           << ",\"wall_ms\":" << frame.wall_ms << ",\"domains\":{";
         std::size_t d = 0;
         for (const auto& [domain, ms] : frame.domain_ms) {
             if (d++) w.stream_ << ',';

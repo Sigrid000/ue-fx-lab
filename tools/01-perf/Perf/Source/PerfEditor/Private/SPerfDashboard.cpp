@@ -187,9 +187,14 @@ FString SPerfDashboard::BuildSummaryText() const
     FString Out;
     Out += FString::Printf(TEXT("Session: %s\nScenario: %s\nPlatform: %s\n\n"), UTF8_TO_TCHAR(Report.session_name.c_str()),
                            UTF8_TO_TCHAR(Report.scenario.c_str()), UTF8_TO_TCHAR(Report.platform.c_str()));
-    Out += FString::Printf(TEXT("FRAME TIME\n  Average  %.2f ms\n  P50      %.2f ms\n  P95      %.2f ms\n  P99      %.2f ms\n  Max      %.2f ms\n\n"),
-                           Report.frame_time.average, Report.frame_time.p50, Report.frame_time.p95, Report.frame_time.p99, Report.frame_time.maximum);
-    Out += FString::Printf(TEXT("HITCHES\n  >25 ms   %llu\n  >33 ms   %llu\n  >50 ms   %llu\n  >100 ms  %llu\n\n"),
+    Out += FString::Printf(
+        TEXT("FRAME BUSY (hitch uses this; idle/MaxFPS sleep removed)\n  Average  %.2f ms\n  P50      %.2f ms\n  P95      %.2f ms\n  P99      %.2f ms\n  Max      %.2f ms\n\n"),
+        Report.frame_time.average, Report.frame_time.p50, Report.frame_time.p95, Report.frame_time.p99, Report.frame_time.maximum);
+    Out += FString::Printf(
+        TEXT("FRAME INTERVAL (wall clock; includes tick-rate sleep)\n  Average  %.2f ms\n  P50      %.2f ms\n  P95      %.2f ms\n  P99      %.2f ms\n  Max      %.2f ms\n\n"),
+        Report.frame_interval.average, Report.frame_interval.p50, Report.frame_interval.p95, Report.frame_interval.p99,
+        Report.frame_interval.maximum);
+    Out += FString::Printf(TEXT("HITCHES (busy time)\n  >25 ms   %llu\n  >33 ms   %llu\n  >50 ms   %llu\n  >100 ms  %llu\n\n"),
                            static_cast<uint64>(Report.hitch_25_count), static_cast<uint64>(Report.hitch_33_count),
                            static_cast<uint64>(Report.hitch_50_count), static_cast<uint64>(Report.hitch_100_count));
 
