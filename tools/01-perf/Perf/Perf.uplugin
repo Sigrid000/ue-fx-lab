@@ -1,0 +1,18 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "Perf",
+  "Description": "Performance intelligence for Unreal Engine: trace analysis, deterministic findings, regression gates, editor tooling and headless CI.",
+  "Category": "Performance",
+  "CreatedBy": "ZL Multi-Dev",
+  "CanContainContent": false,
+  "IsBetaVersion": true,
+  "Installed": false,
+  "Modules": [
+    { "Name": "PerfCore", "Type": "Runtime", "LoadingPhase": "Default" },
+    { "Name": "PerfTrace", "Type": "Editor", "LoadingPhase": "Default" },
+    { "Name": "PerfEditor", "Type": "Editor", "LoadingPhase": "Default" },
+    { "Name": "PerfCommandlet", "Type": "Editor", "LoadingPhase": "Default" }
+  ]
+}
