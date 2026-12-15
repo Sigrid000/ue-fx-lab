@@ -64,8 +64,7 @@ void FVolumetricFogSceneViewExtension::PrePostProcessPass_RenderThread(
 		TEXT("VolumetricFogSVE.FogTexture"));
 
 	const float NearPlane = FMath::Max(InView.NearClippingDistance, 1.0f);
-	// Shorter froxel depth keeps nearby fog readable and avoids milking the whole view.
-	const float FarPlane = 4000.0f;
+	const float FarPlane = 6000.0f;
 	const FVector3f CameraPos(InView.ViewMatrices.GetViewOrigin());
 	const FVector3f CameraForward(InView.GetViewDirection());
 	const FMatrix44f ClipToWorld(InView.ViewMatrices.GetClipToWorld());
@@ -76,12 +75,12 @@ void FVolumetricFogSceneViewExtension::PrePostProcessPass_RenderThread(
 			GraphBuilder.AllocParameters<FVolumetricFogFillCS::FParameters>();
 		PassParameters->RWVBuffer = GraphBuilder.CreateUAV(FroxelVolume);
 		PassParameters->GridSize = GridSize;
-		// Optical depth ~ Density*Far ≈ 0.48 → far T≈0.62; scene remains visible.
-		PassParameters->Density = 0.00012f;
-		// Stronger height falloff → denser near ground, clearer above.
-		PassParameters->HeightFalloff = 0.0035f;
-		PassParameters->FogBaseZ = CameraPos.Z - 150.0f;
-		PassParameters->Albedo = FVector3f(0.78f, 0.84f, 0.95f);
+		// Restore visible near→far melt (close to the first working look).
+		PassParameters->Density = 0.00055f;
+		PassParameters->HeightFalloff = 0.0012f;
+		// MUST be camera-relative: absolute Z=0 is wrong for most UE levels → fog vanishes.
+		PassParameters->FogBaseZ = CameraPos.Z - 120.0f;
+		PassParameters->Albedo = FVector3f(0.82f, 0.88f, 0.95f);
 		PassParameters->NearPlane = NearPlane;
 		PassParameters->FarPlane = FarPlane;
 		PassParameters->CameraPos = CameraPos;
@@ -109,10 +108,9 @@ void FVolumetricFogSceneViewExtension::PrePostProcessPass_RenderThread(
 		PassParameters->CameraPos = CameraPos;
 		PassParameters->CameraForward = CameraForward;
 		PassParameters->ClipToWorld = ClipToWorld;
-		PassParameters->LightDirection = FVector3f(0.35f, 0.15f, 0.9f).GetSafeNormal();
-		// Was ~8 → blew out to flat gray milk. Soft daylight scale.
-		PassParameters->LightColor = FVector3f(1.6f, 1.55f, 1.45f);
-		PassParameters->PhaseG = 0.35f;
+		PassParameters->LightDirection = FVector3f(0.3f, 0.2f, 0.9f).GetSafeNormal();
+		PassParameters->LightColor = FVector3f(4.0f, 3.7f, 3.2f);
+		PassParameters->PhaseG = 0.25f;
 
 		TShaderMapRef<FVolumetricFogLightCS> ComputeShader(GetGlobalShaderMap(InView.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(

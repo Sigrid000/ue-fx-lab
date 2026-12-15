@@ -38,8 +38,9 @@ void FillExtinctionCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	float3 WorldPos = ReconstructWorldPosition(UV, ViewDepth);
 
-	// Height fog style: denser near FogBaseZ, thinner as Z increases
-	float Extinction = max(Density * exp(-HeightFalloff * (WorldPos.z - FogBaseZ)), 0.0f);
+	// Height fog: full density at/below FogBaseZ, thins only when rising above it.
+	float HeightAbove = max(WorldPos.z - FogBaseZ, 0.0f);
+	float Extinction = max(Density * exp(-HeightFalloff * HeightAbove), 0.0f);
 	float3 Scattering = Albedo * Extinction;
 
 	RWVBuffer[DispatchThreadId] = float4(Scattering, Extinction);
