@@ -3,11 +3,8 @@
 用 **Scene View Extension + Compute Shader** 简化复现 UE 体积雾主路：  
 `Fill 介质 → LightScattering（方向光 × HG）→ Integrate → Compose`。
 
-目标是讲清 froxel / 消光 / 相位 / 积分合成，而不是 1:1 复刻引擎内置 Volumetric Fog。
+没有 1:1 复刻引擎内置 Volumetric Fog，只是简单做效果看插件方式怎么添渲染效果
 
-## 预览
-
-![after](preview-after.png)
 
 近处格子清楚、远处溶进雾色 —— 视线积分让透射 `T` 随距离衰减。
 
@@ -37,6 +34,3 @@
 - **有：** froxel、介质、单方向光 × HG、积分合成  
 - **暂无：** 多光源、阴影光柱、时间 reprojection、非线性 froxel 深度、Exponential Height Fog 编辑器集成  
 
-## 关于关卡文件
-
-本目录**不上传** `.umap`。本地用任意空关卡 / 练习工程即可验证插件。
