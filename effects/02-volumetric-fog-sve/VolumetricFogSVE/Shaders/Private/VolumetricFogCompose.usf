@@ -1,0 +1,32 @@
+// Step 4b: Compose — Final = FogColor + SceneColor * Transmittance.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float4> SceneColorTexture;
+Texture2D<float4> FogTexture;
+SamplerState FogSampler;
+RWTexture2D<float4> RWOutput;
+int2 TextureExtent;
+int2 ViewMin;
+int2 ViewSize;
+
+[numthreads(8, 8, 1)]
+void ComposeFogCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= (uint2)ViewSize))
+	{
+		return;
+	}
+
+	const int2 Pixel = ViewMin + int2(DispatchThreadId.xy);
+	if (any(Pixel < 0) || any(Pixel >= TextureExtent))
+	{
+		return;
+	}
+
+	const float2 UV = (float2(DispatchThreadId.xy) + 0.5f) / float2(ViewSize);
+	const float4 Fog = FogTexture.SampleLevel(FogSampler, UV, 0); // rgb=fog, a=T
+	const float4 Scene = SceneColorTexture[Pixel];
+
+	RWOutput[Pixel] = float4(Fog.rgb + Scene.rgb * Fog.a, Scene.a);
+}

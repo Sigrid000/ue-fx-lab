@@ -1,0 +1,59 @@
+// Step 3: LightScattering — InScatter = LightColor * Phase(HG) * Scattering.
+// Reads Step2 medium (rgb=σs, a=σt), writes light volume (rgb=in-scatter, a=σt).
+// No integration / screen compose yet.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D<float4> VBuffer;
+RWTexture3D<float4> RWLightVolume;
+int3 GridSize;
+float NearPlane;
+float FarPlane;
+float3 CameraPos;
+float3 CameraForward;
+float4x4 ClipToWorld;
+float3 LightDirection; // direction toward the light (world)
+float3 LightColor;
+float PhaseG;
+
+float3 ReconstructWorldPosition(float2 UV, float ViewDepth)
+{
+	float2 ClipXY = float2(UV.x * 2.0f - 1.0f, 1.0f - UV.y * 2.0f);
+	float4 WorldH = mul(float4(ClipXY, 1.0f, 1.0f), ClipToWorld);
+	float3 WorldDir = normalize(WorldH.xyz / max(WorldH.w, 1e-5f) - CameraPos);
+	float RayT = ViewDepth / max(dot(WorldDir, CameraForward), 1e-3f);
+	return CameraPos + WorldDir * RayT;
+}
+
+// Henyey-Greenstein phase; CosTheta = dot(ViewToCamera, LightDir)
+float HGPhase(float CosTheta, float G)
+{
+	float G2 = G * G;
+	float Nom = 1.0f - G2;
+	float Denom = 4.0f * 3.14159265f * pow(max(1.0f + G2 - 2.0f * G * CosTheta, 1e-4f), 1.5f);
+	return Nom / Denom;
+}
+
+[numthreads(4, 4, 4)]
+void LightScatteringCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= (uint3)GridSize))
+	{
+		return;
+	}
+
+	float4 Medium = VBuffer[DispatchThreadId]; // rgb = σs, a = σt
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5f) / float2(GridSize.xy);
+	float Z01 = (float(DispatchThreadId.z) + 0.5f) / float(GridSize.z);
+	float ViewDepth = lerp(NearPlane, FarPlane, Z01);
+
+	float3 WorldPos = ReconstructWorldPosition(UV, ViewDepth);
+	float3 ViewToCamera = normalize(CameraPos - WorldPos);
+
+	float CosTheta = dot(ViewToCamera, LightDirection); // [-1,1], allow backscatter
+	float Phase = HGPhase(CosTheta, PhaseG);
+
+	float3 InScatter = LightColor * Phase * Medium.rgb;
+	RWLightVolume[DispatchThreadId] = float4(InScatter, Medium.a);
+}
