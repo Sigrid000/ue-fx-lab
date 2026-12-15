@@ -1,0 +1,33 @@
+// Step 4a: FinalIntegration — march each froxel column (near→far).
+// Out: rgb = accumulated fog light, a = remaining transmittance T.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture3D<float4> LightVolume;
+RWTexture2D<float4> RWFogTexture;
+int3 GridSize;
+float NearPlane;
+float FarPlane;
+
+[numthreads(8, 8, 1)]
+void IntegrateFogCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= (uint2)GridSize.xy))
+	{
+		return;
+	}
+
+	const float SliceDt = (FarPlane - NearPlane) / max(float(GridSize.z), 1.0f);
+
+	float Transmittance = 1.0f;
+	float3 FogColor = 0.0f.xxx;
+
+	for (int Z = 0; Z < GridSize.z; ++Z)
+	{
+		float4 Sample = LightVolume[int3(DispatchThreadId.xy, Z)]; // rgb=in-scatter, a=σt
+		FogColor += Transmittance * Sample.rgb * SliceDt;
+		Transmittance *= exp(-Sample.a * SliceDt);
+	}
+
+	RWFogTexture[DispatchThreadId.xy] = float4(FogColor, Transmittance);
+}

@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "Volumetric Fog SVE",
+	"Description": "Froxel volumetric fog via Scene View Extension (learning / portfolio).",
+	"Category": "Rendering",
+	"CreatedBy": "Fog",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Modules": [
+		{
+			"Name": "VolumetricFogSVE",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	]
+}

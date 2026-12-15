@@ -1,0 +1,46 @@
+// Step 2 only: fill each froxel with extinction (and scattering = Albedo * extinction).
+// No lighting / integration / screen compose yet.
+
+#include "/Engine/Public/Platform.ush"
+
+RWTexture3D<float4> RWVBuffer;
+int3 GridSize;
+float Density;
+float HeightFalloff;
+float FogBaseZ;
+float3 Albedo;
+float NearPlane;
+float FarPlane;
+float3 CameraPos;
+float3 CameraForward;
+float4x4 ClipToWorld;
+
+float3 ReconstructWorldPosition(float2 UV, float ViewDepth)
+{
+	float2 ClipXY = float2(UV.x * 2.0f - 1.0f, 1.0f - UV.y * 2.0f);
+	float4 WorldH = mul(float4(ClipXY, 1.0f, 1.0f), ClipToWorld);
+	float3 WorldDir = normalize(WorldH.xyz / max(WorldH.w, 1e-5f) - CameraPos);
+	float RayT = ViewDepth / max(dot(WorldDir, CameraForward), 1e-3f);
+	return CameraPos + WorldDir * RayT;
+}
+
+[numthreads(4, 4, 4)]
+void FillExtinctionCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= (uint3)GridSize))
+	{
+		return;
+	}
+
+	float2 UV = (float2(DispatchThreadId.xy) + 0.5f) / float2(GridSize.xy);
+	float Z01 = (float(DispatchThreadId.z) + 0.5f) / float(GridSize.z);
+	float ViewDepth = lerp(NearPlane, FarPlane, Z01);
+
+	float3 WorldPos = ReconstructWorldPosition(UV, ViewDepth);
+
+	// Height fog style: denser near FogBaseZ, thinner as Z increases
+	float Extinction = max(Density * exp(-HeightFalloff * (WorldPos.z - FogBaseZ)), 0.0f);
+	float3 Scattering = Albedo * Extinction;
+
+	RWVBuffer[DispatchThreadId] = float4(Scattering, Extinction);
+}
